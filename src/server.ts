@@ -1,6 +1,8 @@
 // src/server.ts
+import type { IncomingMessage, ServerResponse } from 'http'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import {
   ListToolsRequestSchema,
   CallToolRequestSchema,
@@ -106,7 +108,7 @@ export function createServer(): Server {
   )
 
   // Initialize bench logger for session instrumentation (DIP-0025)
-  if (storage) {
+  if (storage && !benchLogger) {
     const benchLogDir = storage.statePath
       ? `${storage.statePath}/bench`
       : `${storage.basePath}/.datacore/state/bench`
@@ -339,29 +341,49 @@ export async function runStdio(): Promise<void> {
   }
 }
 
-export async function runHttp(): Promise<void> {
-  const { createServer: createHttpServer } = await import('http')
-  const { StreamableHTTPServerTransport } = await import('@modelcontextprotocol/sdk/server/streamableHttp.js')
+export interface HttpHandlerOptions {
+  tokenMap?: Map<string, string>
+  getTokenMap?: () => Map<string, string>
+  createMcpServer?: () => Server
+}
 
-  await initStorage()
-  checkForUpdate().then(v => { updateAvailable = v })
+export interface StartHttpServerOptions extends HttpHandlerOptions {
+  host?: string
+  port?: number
+  init?: boolean
+}
 
-  const port = parseInt(process.env.DATACORE_HTTP_PORT ?? '3100', 10)
-  const host = process.env.DATACORE_HTTP_HOST ?? '127.0.0.1'
-  const server = createServer()
+export interface StartedHttpServer {
+  httpServer: import('http').Server
+  host: string
+  port: number
+  url: string
+  close: () => Promise<void>
+}
 
-  // Build token→actor map. Multi-token: DATACORE_HTTP_TOKEN_<ACTOR>=<token> per caller.
-  // Single-token compat: DATACORE_HTTP_TOKEN maps to actor 'http'.
+// Build token→actor map. Multi-token: DATACORE_HTTP_TOKEN_<ACTOR>=<token> per caller.
+// Single-token compat: DATACORE_HTTP_TOKEN maps to actor 'http'.
+export function buildHttpTokenMap(env: NodeJS.ProcessEnv = process.env): Map<string, string> {
   const tokenMap = new Map<string, string>()
-  const singleToken = process.env.DATACORE_HTTP_TOKEN
+  const singleToken = env.DATACORE_HTTP_TOKEN
   if (singleToken) tokenMap.set(singleToken, 'http')
-  for (const [key, value] of Object.entries(process.env)) {
+  for (const [key, value] of Object.entries(env)) {
     const m = key.match(/^DATACORE_HTTP_TOKEN_(.+)$/)
     if (m && value) tokenMap.set(value, m[1].toLowerCase())
   }
+  return tokenMap
+}
 
-  const httpServer = createHttpServer(async (req, res) => {
-    if (req.method === 'POST' && req.url === '/mcp') {
+export function createHttpHandler(
+  options: HttpHandlerOptions = {},
+): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
+  const makeServer = options.createMcpServer ?? createServer
+
+  return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const pathname = (req.url ?? '').split('?')[0]
+
+    if (req.method === 'POST' && pathname === '/mcp') {
+      const tokenMap = options.tokenMap ?? options.getTokenMap?.() ?? buildHttpTokenMap()
       let actor: string | undefined
       if (tokenMap.size > 0) {
         const auth = req.headers['authorization']
@@ -373,21 +395,107 @@ export async function runHttp(): Promise<void> {
         }
         actor = tokenMap.get(bearer)
       }
-      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined })
-      await server.connect(transport)
-      await requestContext.run({ actor }, () => transport.handleRequest(req, res))
-    } else if (req.method === 'GET' && req.url === '/health') {
+
+      // Stateless HTTP transport: each POST /mcp request gets a fresh MCP Server
+      // and transport instance, closed when the HTTP response finishes/closes.
+      let mcpServer: Server | null = null
+      let transport: StreamableHTTPServerTransport | null = null
+      let cleanedUp = false
+      const cleanup = () => {
+        if (cleanedUp) return
+        cleanedUp = true
+        if (transport) void Promise.resolve(transport.close()).catch(() => {})
+        if (mcpServer) void Promise.resolve(mcpServer.close()).catch(() => {})
+      }
+      res.on('close', cleanup)
+
+      try {
+        mcpServer = makeServer()
+        transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined })
+        await mcpServer.connect(transport)
+        await requestContext.run({ actor }, () => transport!.handleRequest(req, res))
+      } catch (err) {
+        logger.error(`HTTP /mcp request failed: ${err instanceof Error ? err.message : String(err)}`)
+        cleanup()
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({
+            jsonrpc: '2.0',
+            error: { code: -32603, message: 'Internal server error' },
+            id: null,
+          }))
+        } else if (!res.writableEnded) {
+          res.end()
+        }
+      }
+      return
+    }
+
+    if (req.method === 'GET' && pathname === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ status: 'ok', version: currentVersion }))
-    } else {
-      res.writeHead(404)
-      res.end('Not Found')
+      return
     }
+
+    res.writeHead(404)
+    res.end('Not Found')
+  }
+}
+
+export async function startHttpServer(options: StartHttpServerOptions = {}): Promise<StartedHttpServer> {
+  const { createServer: createHttpServer } = await import('http')
+
+  if (options.init !== false) {
+    await initStorage()
+  }
+
+  const port = options.port ?? parseInt(process.env.DATACORE_HTTP_PORT ?? '3100', 10)
+  const host = options.host ?? process.env.DATACORE_HTTP_HOST ?? '127.0.0.1'
+  const handler = createHttpHandler(options)
+
+  const httpServer = createHttpServer((req, res) => {
+    void handler(req, res).catch((err) => {
+      logger.error(`Unhandled HTTP handler error: ${err instanceof Error ? err.message : String(err)}`)
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          error: { code: -32603, message: 'Internal server error' },
+          id: null,
+        }))
+      } else if (!res.writableEnded) {
+        res.end()
+      }
+    })
   })
 
-  httpServer.listen(port, host, () => {
-    console.log(`Datacore MCP server listening on http://${host}:${port}/mcp`)
+  await new Promise<void>((resolve, reject) => {
+    httpServer.once('error', reject)
+    httpServer.listen(port, host, () => {
+      httpServer.off('error', reject)
+      resolve()
+    })
   })
+
+  const addr = httpServer.address()
+  const boundPort = typeof addr === 'object' && addr !== null ? addr.port : port
+  const close = () => new Promise<void>((resolve, reject) => {
+    httpServer.close((err) => (err ? reject(err) : resolve()))
+  })
+
+  return {
+    httpServer,
+    host,
+    port: boundPort,
+    url: `http://${host}:${boundPort}/mcp`,
+    close,
+  }
+}
+
+export async function runHttp(): Promise<void> {
+  const started = await startHttpServer({ tokenMap: buildHttpTokenMap() })
+  checkForUpdate().then(v => { updateAvailable = v })
+  console.log(`Datacore MCP server listening on ${started.url}`)
 }
 
 // --- Server instructions ---
