@@ -46,7 +46,9 @@ class Logger {
     // Send MCP notification for warning+ if server connected
     if (this.server && LEVEL_ORDER[level] >= LEVEL_ORDER['warning']) {
       try {
-        this.server.sendLoggingMessage({ level, data: truncated })
+        void Promise.resolve(this.server.sendLoggingMessage({ level, data: truncated })).catch(() => {
+          // Server not connected or notification failed — ignore
+        })
       } catch {
         // Server not connected or notification failed — ignore
       }
