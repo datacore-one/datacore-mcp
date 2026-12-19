@@ -109,6 +109,7 @@ export interface ModuleManifest {
       optional?: string[]
     }
   }
+  dependencies?: Array<string | { name: string; version?: string }>
   settings?: Record<string, unknown>
 }
 
@@ -243,6 +244,87 @@ function scanModulesDir(
   return modules
 }
 
+const CORE_DEPENDENCY_NAMES = new Set(['core', 'datacore'])
+
+function manifestDependencyName(dep: unknown): string | null {
+  if (typeof dep === 'string') return dep.split('@')[0]!.trim() || null
+  if (dep && typeof dep === 'object' && typeof (dep as { name?: unknown }).name === 'string') {
+    return ((dep as { name: string }).name).trim() || null
+  }
+  return null
+}
+
+/**
+ * Deterministically order active modules so dependencies load before consumers
+ * (Kahn's algorithm). Modules participating in or blocked by a dependency cycle
+ * are returned in `cyclic` so callers can refuse startup before any side effect.
+ */
+function orderActiveModules(active: DiscoveredModule[]): {
+  ordered: DiscoveredModule[]
+  cyclic: Array<{ mod: DiscoveredModule; cycleNames: string[] }>
+} {
+  const byName = new Map<string, number[]>()
+  for (let i = 0; i < active.length; i++) {
+    const mod = active[i]!
+    const list = byName.get(mod.name) ?? []
+    list.push(i)
+    byName.set(mod.name, list)
+  }
+
+  const inDegree = new Array<number>(active.length).fill(0)
+  const dependents: number[][] = Array.from({ length: active.length }, () => [])
+
+  for (let i = 0; i < active.length; i++) {
+    const mod = active[i]!
+    const rawDeps = Array.isArray(mod.manifest.dependencies) ? mod.manifest.dependencies : []
+    const depIndices = new Set<number>()
+    for (const raw of rawDeps) {
+      const name = manifestDependencyName(raw)
+      if (!name || CORE_DEPENDENCY_NAMES.has(name)) continue
+      for (const providerIdx of byName.get(name) ?? []) depIndices.add(providerIdx)
+    }
+    inDegree[i] = depIndices.size
+    for (const depIdx of depIndices) dependents[depIdx]!.push(i)
+  }
+
+  const cmpIdx = (a: number, b: number): number => {
+    const ma = active[a]!
+    const mb = active[b]!
+    return ma.name.localeCompare(mb.name) || moduleLoadKey(ma).localeCompare(moduleLoadKey(mb)) || a - b
+  }
+
+  const ready: number[] = []
+  for (let i = 0; i < active.length; i++) {
+    if (inDegree[i] === 0) ready.push(i)
+  }
+  ready.sort(cmpIdx)
+
+  const orderedIdx: number[] = []
+  while (ready.length > 0) {
+    const current = ready.shift()!
+    orderedIdx.push(current)
+    for (const dep of dependents[current]!) {
+      inDegree[dep] = inDegree[dep]! - 1
+      if (inDegree[dep] === 0) {
+        ready.push(dep)
+        ready.sort(cmpIdx)
+      }
+    }
+  }
+
+  const orderedSet = new Set(orderedIdx)
+  const remaining: number[] = []
+  for (let i = 0; i < active.length; i++) {
+    if (!orderedSet.has(i)) remaining.push(i)
+  }
+  remaining.sort(cmpIdx)
+  const cycleNames = [...new Set(remaining.map(i => active[i]!.name))].sort()
+  return {
+    ordered: orderedIdx.map(i => active[i]!),
+    cyclic: remaining.map(i => ({ mod: active[i]!, cycleNames })),
+  }
+}
+
 /**
  * Load module tools from discovered modules.
  * Only loads tools from modules that declare provides.tools in module.yaml
@@ -283,6 +365,7 @@ export async function loadModuleTools(
     }
   }
 
+  const active: DiscoveredModule[] = []
   for (const mod of modules) {
     const key = moduleLoadKey(mod)
     moduleRegisteredTools.set(key, new Set())
@@ -307,6 +390,19 @@ export async function loadModuleTools(
       moduleLoadErrors.set(key, 'invalid-identifier')
       continue
     }
+    active.push(mod)
+  }
+
+  const { ordered, cyclic } = orderActiveModules(active)
+  for (const { mod, cycleNames } of cyclic) {
+    const key = moduleLoadKey(mod)
+    const reason = `dependency-cycle: ${cycleNames.join(', ')}`
+    logger.warning(`Module '${mod.name}' tools failed to load (${reason}).`)
+    moduleLoadErrors.set(key, reason)
+  }
+
+  for (const mod of ordered) {
+    const key = moduleLoadKey(mod)
     const declaredTools = mod.manifest.provides?.tools
     if (!Array.isArray(declaredTools) || declaredTools.length === 0) continue
 
